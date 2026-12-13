@@ -98,7 +98,12 @@ export function extractInlineStrokeXml(html, expectedChar) {
   if (!match) return null;
   const xml = unescapeJsStringLiteral(match[1]);
   const unicodeAttr = /unicode="([^"]*)"/.exec(xml);
-  if (!unicodeAttr || unicodeAttr[1] !== expectedChar) {
+  // The MOE server cannot encode characters outside the BMP in this
+  // attribute and writes "?" instead (e.g. 𥑮 U+2546E, whose page title
+  // shows the character correctly). For those, the `xml[<decimalId>]` key
+  // matched above is the identity check; any other value still fails.
+  const astralPlaceholder = decimalId > 0xffff && unicodeAttr?.[1] === "?";
+  if (!unicodeAttr || (unicodeAttr[1] !== expectedChar && !astralPlaceholder)) {
     throw new Error(
       `stroke XML unicode attribute mismatch: expected ${JSON.stringify(expectedChar)}, got ${JSON.stringify(unicodeAttr && unicodeAttr[1])}`,
     );
@@ -183,22 +188,67 @@ export function parseMoeStrokeXml(xml) {
   });
 }
 
-/** 向教育部新版網站取得單一國字的 dictView.jsp 頁面（唯讀 GET，不寫入任何遠端狀態）。 */
-export async function fetchMoeDictViewHtml(char) {
+/**
+ * The MOE server intermittently never accepts a connection
+ * (UND_ERR_CONNECT_TIMEOUT), or accepts one and never answers (observed
+ * stalls of 3+ minutes) — even for strictly sequential requests. Every
+ * attempt is therefore capped by a per-request timeout, and network
+ * errors / timeouts / 429 / 5xx are retried with exponential backoff.
+ * Other HTTP statuses (e.g. 404) are permanent and surface immediately.
+ */
+export const FETCH_TIMEOUT_MS = 30_000;
+export const FETCH_MAX_ATTEMPTS = 8;
+const BACKOFF_BASE_MS = 2_000;
+const BACKOFF_MAX_MS = 60_000;
+
+class PermanentHttpError extends Error {}
+
+/**
+ * 向教育部新版網站取得單一國字的 dictView.jsp 頁面（唯讀 GET，不寫入任何遠端狀態）。
+ * @param {string} char
+ * @param {{ timeoutMs?: number, maxAttempts?: number, sleep?: (ms: number) => Promise<void>, onRetry?: (info: { char: string, attempt: number, delayMs: number, error: unknown }) => void }} [opts]
+ */
+export async function fetchMoeDictViewHtml(char, opts = {}) {
   const id = toDecimalCodepoint(char);
   const url = `${MOE_ORIGIN}/dictView.jsp?ID=${id}`;
-  const res = await fetch(url, {
-    headers: { "User-Agent": "moedict.tw stroke-data provenance check (issue #227)" },
-  });
-  if (!res.ok) {
-    throw new Error(`dictView.jsp?ID=${id} → HTTP ${res.status}`);
+  const timeoutMs = opts.timeoutMs ?? FETCH_TIMEOUT_MS;
+  const maxAttempts = opts.maxAttempts ?? FETCH_MAX_ATTEMPTS;
+  const sleep = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: { "User-Agent": "moedict.tw stroke-data provenance check (issue #227)" },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) {
+        const retryable = res.status === 429 || res.status >= 500;
+        const ErrorClass = retryable ? Error : PermanentHttpError;
+        throw new ErrorClass(`dictView.jsp?ID=${id} → HTTP ${res.status}`);
+      }
+      // The body read is covered by the same timeout signal.
+      return { url, html: await res.text() };
+    } catch (err) {
+      if (err instanceof PermanentHttpError || attempt >= maxAttempts) {
+        if (err instanceof PermanentHttpError || !(err instanceof Error)) throw err;
+        const cause = /** @type {any} */ (err).cause;
+        const detail = cause?.code ?? cause?.message ?? err.name;
+        throw new Error(
+          `dictView.jsp?ID=${id} failed after ${attempt} attempts: ${err.message}${detail ? ` (${detail})` : ""}`,
+          { cause: err },
+        );
+      }
+      const delayMs = Math.min(BACKOFF_BASE_MS * 2 ** (attempt - 1), BACKOFF_MAX_MS);
+      const jittered = Math.round(delayMs / 2 + Math.random() * (delayMs / 2));
+      opts.onRetry?.({ char, attempt, delayMs: jittered, error: err });
+      await sleep(jittered);
+    }
   }
-  return { url, html: await res.text() };
 }
 
 /** 端對端：抓頁面 → 取內嵌 XML → 轉 JSON。回傳 null 代表新版網站也沒有這個字（非端點層級失敗）。 */
-export async function fetchAndConvertMoeStroke(char) {
-  const { url, html } = await fetchMoeDictViewHtml(char);
+export async function fetchAndConvertMoeStroke(char, fetchOpts) {
+  const { url, html } = await fetchMoeDictViewHtml(char, fetchOpts);
   const xml = extractInlineStrokeXml(html, char);
   if (!xml) return null;
   return { sourceUrl: url, xml, json: parseMoeStrokeXml(xml) };

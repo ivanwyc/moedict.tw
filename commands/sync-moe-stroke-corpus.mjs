@@ -236,7 +236,7 @@ export function listZipEntryNames(buf) {
 
 /**
  * Download the discovery zip (or read a local path). Injectable fetch for tests.
- * @param {{ zipUrl?: string, zipPath?: string, fetchImpl?: typeof fetch }} opts
+ * @param {{ zipUrl?: string, zipPath?: string, fetchImpl?: typeof fetch, maxAttempts?: number, timeoutMs?: number, sleep?: (ms: number) => Promise<void>, log?: (msg: string) => void }} opts
  * @returns {Promise<Buffer>}
  */
 export async function loadDiscoveryZip(opts = {}) {
@@ -245,13 +245,35 @@ export async function loadDiscoveryZip(opts = {}) {
   }
   const url = opts.zipUrl ?? DEFAULT_ZIP_URL;
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
-  const res = await fetchImpl(url, {
-    headers: { "User-Agent": "moedict.tw stroke-corpus pipeline" },
-  });
-  if (!res.ok) {
-    throw new Error(`failed to download discovery zip: HTTP ${res.status} from ${url}`);
+  const maxAttempts = opts.maxAttempts ?? 8;
+  const sleep = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  // Same flaky MOE server as dictView.jsp (connect timeouts, silent stalls):
+  // cap each attempt (generously — the zip is large) and retry transient
+  // failures with backoff. Non-429 4xx are permanent.
+  for (let attempt = 1; ; attempt++) {
+    let res;
+    try {
+      res = await fetchImpl(url, {
+        headers: { "User-Agent": "moedict.tw stroke-corpus pipeline" },
+        signal: AbortSignal.timeout(opts.timeoutMs ?? 10 * 60_000),
+      });
+      if (res.ok) return Buffer.from(await res.arrayBuffer());
+    } catch (err) {
+      if (attempt >= maxAttempts) throw err;
+      const e = /** @type {any} */ (err);
+      opts.log?.(
+        `[discover] zip download attempt ${attempt} failed (${e?.message ?? e}${e?.cause?.code ? `, ${e.cause.code}` : ""}); retrying`,
+      );
+      await sleep(Math.min(2_000 * 2 ** (attempt - 1), 60_000));
+      continue;
+    }
+    const retryable = res.status === 429 || res.status >= 500;
+    if (!retryable || attempt >= maxAttempts) {
+      throw new Error(`failed to download discovery zip: HTTP ${res.status} from ${url}`);
+    }
+    opts.log?.(`[discover] zip download attempt ${attempt} got HTTP ${res.status}; retrying`);
+    await sleep(Math.min(2_000 * 2 ** (attempt - 1), 60_000));
   }
-  return Buffer.from(await res.arrayBuffer());
 }
 
 /**
@@ -351,6 +373,7 @@ export async function convertAndWriteEntry(entry, outDir, opts = {}) {
  *   convert?: typeof fetchAndConvertMoeStroke,
  *   limit?: number,
  *   onProgress?: (done: number, total: number, entry: ManifestEntry | null, char: string) => void,
+ *   onFailure?: (char: string, message: string) => void,
  * }} [opts]
  */
 export async function convertCorpus(corpus, outDir, opts = {}) {
@@ -370,6 +393,8 @@ export async function convertCorpus(corpus, outDir, opts = {}) {
   const results = [...done.values()];
   /** @type {string[]} */
   const gaps = [];
+  /** @type {{ char: string, hex: string, error: string }[]} */
+  const failures = [];
 
   async function worker() {
     while (idx < work.length) {
@@ -389,18 +414,24 @@ export async function convertCorpus(corpus, outDir, opts = {}) {
         appendFileSync(checkpointPath, JSON.stringify({ ...entry, status: "ok" }) + "\n");
         opts.onProgress?.(results.length + gaps.length, corpus.length, entry, current.char);
       } catch (err) {
+        const message = String(
+          err && /** @type {Error} */ (err).message ? /** @type {Error} */ (err).message : err,
+        );
         appendFileSync(
           checkpointPath,
           JSON.stringify({
             hex: current.hex,
             char: current.char,
             status: "error",
-            error: String(
-              err && /** @type {Error} */ (err).message ? /** @type {Error} */ (err).message : err,
-            ),
+            error: message,
           }) + "\n",
         );
-        throw err;
+        // One character's failure (fetch already retried with backoff) must
+        // not kill this worker: record it and keep going. Error records are
+        // not treated as done by loadCheckpoint, so a rerun retries them, and
+        // the caller fails closed while any failure remains.
+        failures.push({ char: current.char, hex: current.hex, error: message });
+        opts.onFailure?.(current.char, message);
       }
     }
   }
@@ -408,7 +439,7 @@ export async function convertCorpus(corpus, outDir, opts = {}) {
   await Promise.all(
     Array.from({ length: Math.min(concurrency, Math.max(work.length, 1)) }, () => worker()),
   );
-  return { results, gaps, checkpointPath };
+  return { results, gaps, failures, checkpointPath };
 }
 
 /**
@@ -1440,23 +1471,43 @@ export async function runCli(argv, deps = {}) {
     log(`[discover] loading characters from ${args.charsFile}`);
     corpus = validateAndBuildCorpus(loadCharsFile(args.charsFile));
   } else {
-    log(`[discover] loading official 6063png.zip …`);
+    // Cache the discovery zip in the output dir so resumed runs don't
+    // re-download it from the (flaky) MOE server.
+    const cachedZip = join(outDir, "6063png.zip");
+    const zipPath = args.zipPath ?? (!args.zipUrl && existsSync(cachedZip) ? cachedZip : undefined);
+    log(`[discover] loading official 6063png.zip${zipPath ? ` from ${zipPath}` : ""} …`);
     const zipBytes = await loadDiscoveryZip({
       zipUrl: args.zipUrl,
-      zipPath: args.zipPath,
+      zipPath,
       fetchImpl: deps.fetchImpl,
+      sleep: deps.sleep,
+      log,
     });
     corpus = discoverCorpusFromZipBytes(zipBytes);
+    if (!zipPath && !args.zipUrl) writeFileSync(cachedZip, zipBytes);
   }
   log(`[discover] ${corpus.length} unique characters (expected ${EXPECTED_CORPUS_SIZE})`);
 
   // 2. Convert (with checkpoint resume)
   log(`[convert] writing to ${outDir}/stroke-json/ (concurrency=${args.concurrency ?? 4})`);
-  const { results, gaps, checkpointPath } = await convertCorpus(corpus, outDir, {
+  const convert =
+    deps.convert ??
+    ((char) =>
+      fetchAndConvertMoeStroke(char, {
+        onRetry: ({ attempt, delayMs, error }) => {
+          const e = /** @type {any} */ (error);
+          const why = e?.cause?.code ?? e?.name ?? "";
+          log(
+            `[retry] ${char} attempt ${attempt} failed (${e?.message ?? e}${why ? `, ${why}` : ""}); waiting ${Math.round(delayMs / 1000)}s`,
+          );
+        },
+      }));
+  const { results, gaps, failures, checkpointPath } = await convertCorpus(corpus, outDir, {
     concurrency: args.concurrency,
     checkpointPath: args.checkpoint,
-    convert: deps.convert,
+    convert,
     limit: args.limit,
+    onFailure: (char, message) => log(`[convert] FAILED ${char}: ${message}`),
     onProgress: (done, total, entry, char) => {
       if (done % 100 === 0 || done === total) {
         log(
@@ -1465,6 +1516,16 @@ export async function runCli(argv, deps = {}) {
       }
     },
   });
+
+  if (failures.length > 0) {
+    throw new Error(
+      `${failures.length} characters failed after retries (${failures
+        .slice(0, 20)
+        .map((f) => f.char)
+        .join("")}${failures.length > 20 ? "…" : ""}); ` +
+        `rerun the same command to resume — completed characters are kept in ${checkpointPath}`,
+    );
+  }
 
   if (gaps.length > 0) {
     log(
